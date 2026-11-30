@@ -1,3 +1,33 @@
 client_secrets.json
 youtube_token.pickle
 config.json
+# --- Sessão do Navegador (o que está gerando mais de 2.000 arquivos) ---
+ml_perfil_sessao/
+
+# --- Cache do Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.spec
+
+# --- Ambientes Virtuais ---
+venv/
+.venv/
+env/
+
+# --- Arquivos Temporários de Vídeo e CSV de Teste ---
+temp_*.mp4
+*.mp4
+agendamento_new.csv
+main_gui.zip
+
+# --- Credenciais e Chaves Privadas (segurança crítica) ---
+client_secrets.json
+youtube_token.pickle
+.env
+
+# --- VS Code e Sistema ---
+.vscode/
+*.log
+Thumbs.db
+Desktop.ini
