@@ -11,11 +11,11 @@ class MetaPublisher:
         facebook_page_token: Optional[str] = None
     ):
         self.ig_id = instagram_account_id
-        self.fb_page_id = facebook_page_id
+        self.fb_page_id = facebook_page_id or "141202902413467"
         self.token = access_token
         # Usa o token dedicado da Página para o Facebook; se não houver, usa o token principal
         self.fb_token = facebook_page_token or access_token
-        self.base_url = "https://graph.facebook.com/v18.0"
+        self.base_url = "https://graph.facebook.com/v21.0"
 
     def publicar_reels_instagram(self, video_url: str, caption: str) -> str:
         """Publica o Reels na conta do Instagram."""
@@ -58,11 +58,11 @@ class MetaPublisher:
 
     def publicar_facebook_pagina(self, video_url: str, caption: str) -> str | None:
         """Publica o vídeo especificamente no Facebook Reels da Página."""
-        if not self.fb_page_id and not self.fb_token:
+        if not self.fb_page_id or not self.fb_token:
             return None
 
-        # 1. Iniciar a sessão de upload de Reels na Página
-        init_url = f"{self.base_url}/me/video_reels"
+        # 1. Iniciar a sessão de upload de Reels usando o ID explícito da Página
+        init_url = f"{self.base_url}/{self.fb_page_id}/video_reels"
         init_payload = {
             'upload_phase': 'start',
             'access_token': self.fb_token
@@ -75,7 +75,7 @@ class MetaPublisher:
         video_id = init_res['video_id']
 
         # 2. Fazer o envio do arquivo do vídeo via file_url para o nó do vídeo
-        upload_url = f"https://rupload.facebook.com/video-upload/v18.0/{video_id}"
+        upload_url = f"https://rupload.facebook.com/video-upload/v21.0/{video_id}"
         upload_headers = {
             'Authorization': f'OAuth {self.fb_token}',
             'file_url': video_url
@@ -85,8 +85,8 @@ class MetaPublisher:
         if not upload_res.get('success', False) and 'id' not in upload_res:
             raise Exception(f"[Facebook Reels] Erro no envio do vídeo: {upload_res}")
 
-        # 3. Publicar o Reels no feed de Reels da Página
-        publish_url = f"{self.base_url}/me/video_reels"
+        # 3. Publicar o Reels no feed de Reels da Página usando o ID explícito
+        publish_url = f"{self.base_url}/{self.fb_page_id}/video_reels"
         publish_payload = {
             'upload_phase': 'finish',
             'video_id': video_id,
