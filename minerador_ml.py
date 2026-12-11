@@ -15,6 +15,11 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY", "sb_publishable_rZ1pfEf_bRvs51m3tZIqlw_
 SUPABASE_BUCKET = os.getenv("SUPABASE_BUCKET", "videos-reels")
 CSV_FILE = os.getenv("CSV_FILE_PATH", "agendamento_new.csv")
 DURACAO_MINIMA_SEGUNDOS = 15
+LIMITE_DESCRICAO = 300
+
+# XPaths exatos da barra de afiliados do Mercado Livre
+XPATH_BTN_COMPARTILHAR = "xpath=/html/body/div[1]/nav/div/div[3]/div[2]/div/button"
+XPATH_BTN_COPIAR_LINK = "xpath=/html/body/div[1]/nav/div/div[3]/div[2]/div[2]/div/div/div/div/div[2]/div/div/div/div[2]/div/div/div/button"
 
 if not SUPABASE_KEY:
     raise ValueError("❌ SUPABASE_KEY não configurada.")
@@ -34,7 +39,7 @@ def obter_duracao_video(caminho_video: str) -> float:
             ],
             capture_output=True,
             text=True,
-            timeout=15
+            timeout=10
         )
         return float(res.stdout.strip())
     except Exception:
@@ -50,9 +55,10 @@ def upload_supabase_stream(video_url: str) -> str:
     print(f"   📥 Baixando vídeo: {video_url[:65]}...")
     headers = {"User-Agent": "Mozilla/5.0"}
     res = requests.get(video_url, headers=headers, stream=True, timeout=60)
-    
+    res.raise_for_status()
+
     with open(caminho_bruto, "wb") as f:
-        for chunk in res.iter_content(chunk_size=8192):
+        for chunk in res.iter_content(chunk_size=16384):
             if chunk:
                 f.write(chunk)
 
@@ -60,7 +66,7 @@ def upload_supabase_stream(video_url: str) -> str:
     duracao = obter_duracao_video(caminho_bruto)
 
     if 0 < duracao < DURACAO_MINIMA_SEGUNDOS:
-        print(f"   🔄 Vídeo curto detectado ({duracao:.1f}s). Estendendo para {DURACAO_MINIMA_SEGUNDOS}s...")
+        print(f"   🔄 Vídeo curto ({duracao:.1f}s). Estendendo para {DURACAO_MINIMA_SEGUNDOS}s...")
         proc = subprocess.run(
             [
                 "ffmpeg", "-y",
@@ -76,7 +82,7 @@ def upload_supabase_stream(video_url: str) -> str:
         if proc.returncode == 0 and os.path.exists(caminho_final) and os.path.getsize(caminho_final) > 0:
             arquivo_para_upload = caminho_final
 
-    print(f"   ☁️ Enviando ao Supabase Bucket '{SUPABASE_BUCKET}' ({nome_arquivo})...")
+    print(f"   ☁️ Enviando ao Supabase ({nome_arquivo})...")
     with open(arquivo_para_upload, "rb") as f:
         supabase.storage.from_(SUPABASE_BUCKET).upload(
             path=nome_arquivo,
@@ -94,74 +100,79 @@ def upload_supabase_stream(video_url: str) -> str:
 
 
 def selecionar_melhor_video_url(candidatos: list[str]) -> str | None:
-    """Filtra prévias curtas e escolhe o maior arquivo MP4 disponível entre os candidatos."""
+    """Prioriza o melhor MP4 disponível sem descartar vídeos curtos se forem a única opção."""
     urls_limpas = []
-    termos_ignorados = ("preview", "thumb", "short", "teaser", "sample")
-
     for raw in candidatos:
         u = raw.replace("\\u002F", "/").replace("&amp;", "&").strip()
         if not u.startswith("http") or u.startswith("blob:"):
             continue
-        if any(termo in u.lower() for termo in termos_ignorados):
+        if "mlstatic.com" not in u and "mercadolivre" not in u:
             continue
         if u not in urls_limpas:
             urls_limpas.append(u)
 
     if not urls_limpas:
         return None
-    if len(urls_limpas) == 1:
-        return urls_limpas[0]
 
-    melhor_url = urls_limpas[0]
-    maior_tamanho = -1
-    headers = {"User-Agent": "Mozilla/5.0"}
+    termos_baixa_prioridade = ("preview", "thumb", "teaser", "sample")
 
-    for u in urls_limpas:
-        try:
-            head = requests.head(u, headers=headers, allow_redirects=True, timeout=10)
-            tamanho = int(head.headers.get("Content-Length", 0))
-            if tamanho > maior_tamanho:
-                maior_tamanho = tamanho
-                melhor_url = u
-        except Exception:
-            continue
+    def pontuacao(url: str) -> tuple[int, int]:
+        u_low = url.lower()
+        eh_principal = 0 if any(t in u_low for t in termos_baixa_prioridade) else 1
+        qualidade = 4 if ("1080" in u_low or "hd" in u_low) else (3 if "720" in u_low else (2 if "480" in u_low else 1))
+        return (eh_principal, qualidade)
 
-    return melhor_url
+    urls_limpas.sort(key=pontuacao, reverse=True)
+    return urls_limpas[0]
+
+
+def formatar_descricao(texto: str, limite: int = LIMITE_DESCRICAO) -> str:
+    """Limpa espaços e garante no máximo 300 caracteres sem quebrar palavras."""
+    texto_limpo = " ".join(texto.split()).strip()
+    if len(texto_limpo) <= limite:
+        return texto_limpo
+    corte = texto_limpo[: limite - 3].rsplit(" ", 1)[0]
+    return corte + "..."
 
 
 def obter_link_meli_la(page) -> str | None:
-    """Clica no botão Compartilhar e copia o link meli.la usando o botão de cópia do modal."""
+    """Clica no botão Compartilhar da barra de afiliados e copia o link meli.la."""
     try:
         page.evaluate("window.scrollTo(0, 0)")
-        time.sleep(1)
 
-        btn_compartilhar = page.locator("nav button:has-text('Compartilhar'), nav a:has-text('Compartilhar')").first
-        if not btn_compartilhar.is_visible():
-            btn_compartilhar = page.wait_for_selector("text=Compartilhar", timeout=5000)
+        # 1. Clica no botão Compartilhar da barra de afiliados (XPath exato com fallback)
+        btn_compartilhar = page.locator(XPATH_BTN_COMPARTILHAR).first
+        try:
+            btn_compartilhar.wait_for(state="visible", timeout=6000)
+        except Exception:
+            btn_compartilhar = page.locator("nav button:has-text('Compartilhar')").first
+            btn_compartilhar.wait_for(state="visible", timeout=4000)
 
+        time.sleep(0.4)
         btn_compartilhar.click()
-        print("   👉 Botão 'Compartilhar' clicado. Aguardando modal...")
 
-        page.wait_for_selector("text=Gerar link / ID de produto", timeout=8000)
-        time.sleep(1.2)
+        # 2. Aguarda o botão de copiar o link do produto aparecer no modal
+        btn_copiar = page.locator(XPATH_BTN_COPIAR_LINK).first
+        try:
+            btn_copiar.wait_for(state="visible", timeout=6000)
+            time.sleep(0.8)  # Aguarda o link meli.la ser gerado
+            btn_copiar.click()
+            time.sleep(0.4)
+        except Exception:
+            time.sleep(1.2)
 
         link_afiliado = None
-
-        xpath_botao_copiar = "xpath=/html/body/div[1]/nav/div/div[3]/div[2]/div[2]/div/div/div/div/div[2]/div/div/div/div[2]/div/div/div"
         try:
-            btn_copiar = page.locator(xpath_botao_copiar).first
-            if btn_copiar.is_visible():
-                btn_copiar.click()
-                time.sleep(0.5)
-                texto_clipboard = page.evaluate("navigator.clipboard.readText()")
-                if texto_clipboard and "meli.la/" in texto_clipboard:
-                    link_afiliado = texto_clipboard.strip()
+            texto_clipboard = page.evaluate("navigator.clipboard.readText()")
+            if texto_clipboard and "meli.la/" in texto_clipboard:
+                link_afiliado = texto_clipboard.strip()
         except Exception:
             pass
 
+        # Fallback: lê direto do input dentro do modal caso o clipboard não retorne
         if not link_afiliado:
             link_afiliado = page.evaluate("""() => {
-                const inputs = Array.from(document.querySelectorAll('nav input'));
+                const inputs = Array.from(document.querySelectorAll('nav input, input'));
                 for (const inp of inputs) {
                     if (inp.value && inp.value.includes('meli.la/')) {
                         return inp.value.trim();
@@ -171,17 +182,17 @@ def obter_link_meli_la(page) -> str | None:
             }""")
 
         page.keyboard.press("Escape")
-        time.sleep(0.4)
+        time.sleep(0.3)
 
         if link_afiliado and "meli.la/" in link_afiliado:
-            print(f"   🎯 Link de afiliado capturado: {link_afiliado}")
+            print(f"   🎯 Link meli.la capturado: {link_afiliado}")
             return link_afiliado
 
-        print("   ⚠️ Modal abriu, mas o link meli.la não foi obtido.")
+        print("   ⚠️ Modal abriu, mas o link meli.la não foi encontrado.")
         return None
 
     except Exception as e:
-        print(f"   ⚠️ Erro ao capturar link de afiliado: {e}")
+        print(f"   ⚠️ Erro na barra de afiliados: {str(e).splitlines()[0]}")
         try:
             page.keyboard.press("Escape")
         except Exception:
@@ -190,7 +201,7 @@ def obter_link_meli_la(page) -> str | None:
 
 
 def extrair_dados_produto(page, url_produto: str) -> dict | None:
-    """Inspeciona a página, extrai título, descrição limpa, vídeo MP4 completo e link meli.la."""
+    """Extrai título, descrição (máx 300 chars), vídeo MP4 e link meli.la."""
     try:
         mp4_interceptados = []
 
@@ -199,64 +210,60 @@ def extrair_dados_produto(page, url_produto: str) -> dict | None:
                 mp4_interceptados.append(response.url)
 
         page.on("response", capturar_resposta)
+        page.goto(url_produto, wait_until="domcontentloaded", timeout=20000)
+        time.sleep(1.2)  # Aguarda galeria e barra de afiliados hidratarem
 
-        page.goto(url_produto, wait_until="domcontentloaded", timeout=25000)
-        time.sleep(1.2)
+        # Verifica indícios de vídeo na galeria ou HTML
+        conteudo = page.content()
+        seletor_thumb_video = ".ui-pdp-gallery__thumbnail--video, [data-testid='video-thumbnail'], .ui-pdp-gallery__thumbnail:has(svg)"
+        tem_thumb_video = page.locator(seletor_thumb_video).count() > 0
+        matches_html = re.findall(r'https://[^\s"\'<>]+\.mp4[^\s"\'<>]*', conteudo)
 
-        # Tenta clicar na miniatura de vídeo da galeria para forçar o carregamento do stream principal
-        try:
-            thumb_video = page.locator(
-                ".ui-pdp-gallery__thumbnail--video, [data-testid='video-thumbnail'], button[aria-label*='vídeo' i]"
-            ).first
-            if thumb_video.is_visible():
-                thumb_video.click()
-                time.sleep(1.5)
-        except Exception:
-            pass
+        if not tem_thumb_video and not matches_html and not mp4_interceptados:
+            page.remove_listener("response", capturar_resposta)
+            print("   ⏩ Pulando: anúncio sem vídeo.")
+            return None
+
+        # Se tem miniatura de vídeo, clica para carregar o stream principal
+        if tem_thumb_video:
+            try:
+                page.locator(seletor_thumb_video).first.click(timeout=2000)
+                time.sleep(1.0)
+            except Exception:
+                pass
 
         page.remove_listener("response", capturar_resposta)
 
-        # 1. Título
-        titulo_elem = page.query_selector("h1.ui-pdp-title")
-        if not titulo_elem:
-            return None
-        titulo = titulo_elem.inner_text().strip()
-
-        # 2. Descrição (em linha única e limitada estritamente abaixo de 900 caracteres)
-        desc_elem = page.query_selector(".ui-pdp-description__content, p.ui-pdp-description__content")
-        if desc_elem:
-            texto_bruto = " ".join(desc_elem.inner_text().split())
-        else:
-            texto_bruto = f"{titulo} com o melhor preço e desconto exclusivo por tempo limitado no Mercado Livre."
-
-        limite_max = 890
-        if len(texto_bruto) > limite_max:
-            descricao = texto_bruto[:limite_max].rsplit(" ", 1)[0] + "..."
-        else:
-            descricao = texto_bruto
-
-        # 3. Vídeo MP4 (coleta todas as fontes e escolhe a maior/completa)
-        candidatos = list(mp4_interceptados)
-        conteudo = page.content()
-        matches = re.findall(r'https://[^\s"\'<>]+\.mp4[^\s"\'<>]*', conteudo)
-        for m in matches:
-            if "mlstatic.com" in m or "mercadolivre" in m:
-                candidatos.append(m)
-
-        sources = page.query_selector_all("video source, video")
-        for s in sources:
+        candidatos = list(mp4_interceptados) + list(matches_html)
+        for s in page.query_selector_all("video source, video"):
             src = s.get_attribute("src")
             if src:
                 candidatos.append(src)
 
         video_url = selecionar_melhor_video_url(candidatos)
         if not video_url:
+            print("   ⏩ Pulando: player sem URL .mp4 direta (somente HLS/blob).")
             return None
 
-        # 4. Link meli.la oficial
+        # 1. Título
+        titulo_elem = page.query_selector("h1.ui-pdp-title")
+        if not titulo_elem:
+            print("   ⏩ Pulando: título não encontrado.")
+            return None
+        titulo = titulo_elem.inner_text().strip()
+
+        # 2. Descrição (máximo 300 caracteres)
+        desc_elem = page.query_selector(".ui-pdp-description__content, p.ui-pdp-description__content")
+        if desc_elem:
+            texto_bruto = desc_elem.inner_text()
+        else:
+            texto_bruto = f"{titulo} com desconto especial por tempo limitado no Mercado Livre!"
+        descricao = formatar_descricao(texto_bruto, limite=LIMITE_DESCRICAO)
+
+        # 3. Link meli.la usando os XPaths exatos da barra de afiliados
         link_afiliado = obter_link_meli_la(page)
         if not link_afiliado or "meli.la" not in link_afiliado:
-            print("   ⏩ Sem link meli.la no modal. Ignorando...")
+            print("   ⏩ Pulando: sem link meli.la.")
             return None
 
         return {
@@ -266,12 +273,12 @@ def extrair_dados_produto(page, url_produto: str) -> dict | None:
             "video_url": video_url
         }
     except Exception as e:
-        print(f"   ⚠️ Erro ao analisar item: {e}")
+        print(f"   ⚠️ Erro ao processar anúncio: {str(e).splitlines()[0]}")
         return None
 
 
 def salvar_linha_csv(dados: dict, data_hora: str):
-    """Grava exatamente as 6 colunas padrão no agendamento.csv."""
+    """Grava exatamente as 6 colunas padrão no CSV."""
     linha = pd.DataFrame([{
         "titulo": dados["titulo"],
         "descricao": dados["descricao"],
@@ -282,29 +289,33 @@ def salvar_linha_csv(dados: dict, data_hora: str):
     }])
 
     colunas = ["titulo", "descricao", "link_compra", "video_path", "agendamento_data_hora", "status"]
-    
+
     if not os.path.exists(CSV_FILE):
         linha[colunas].to_csv(CSV_FILE, index=False, encoding="utf-8")
     else:
         linha[colunas].to_csv(CSV_FILE, mode="a", header=False, index=False, encoding="utf-8")
 
-    print(f"   💾 Linha salva no CSV: [{data_hora}] {dados['titulo'][:30]}...")
+    print(f"   💾 Salvo no CSV: [{data_hora}] {dados['titulo'][:35]}...")
 
 
 def minerar_produtos(meta_qtd: int = 50, intervalo_minutos: int = 30):
     user_data_dir = os.path.join(os.getcwd(), "ml_perfil_sessao")
     produtos_salvos = 0
+    titulos_existentes = set()
 
     proximo_dt = datetime.now() + timedelta(minutes=15)
     if os.path.exists(CSV_FILE):
         try:
             df = pd.read_csv(CSV_FILE, encoding="utf-8")
-            if not df.empty and "agendamento_data_hora" in df.columns:
-                horarios = df["agendamento_data_hora"].dropna().tolist()
-                if horarios:
-                    ultimo = datetime.strptime(str(horarios[-1]).strip(), "%Y-%m-%d %H:%M")
-                    if ultimo > datetime.now():
-                        proximo_dt = ultimo + timedelta(minutes=intervalo_minutos)
+            if not df.empty:
+                if "titulo" in df.columns:
+                    titulos_existentes = set(df["titulo"].dropna().astype(str).str.strip())
+                if "agendamento_data_hora" in df.columns:
+                    horarios = df["agendamento_data_hora"].dropna().tolist()
+                    if horarios:
+                        ultimo = datetime.strptime(str(horarios[-1]).strip(), "%Y-%m-%d %H:%M")
+                        if ultimo > datetime.now():
+                            proximo_dt = ultimo + timedelta(minutes=intervalo_minutos)
         except Exception:
             pass
 
@@ -316,20 +327,26 @@ def minerar_produtos(meta_qtd: int = 50, intervalo_minutos: int = 30):
             no_viewport=True,
             permissions=["clipboard-read", "clipboard-write"],
         )
+
         page = context.pages[0] if context.pages else context.new_page()
 
         pagina = 1
-        while produtos_salvos < meta_qtd and pagina <= 25:
-            url_ofertas = f"https://www.mercadolivre.com.br/ofertas?page={pagina}&promotion_type=lightning"
-            print(f"\n🌐 [Página {pagina}] Buscando ofertas relâmpago...")
-            
+        while produtos_salvos < meta_qtd and pagina <= 40:
+            url_ofertas = (
+                "https://www.mercadolivre.com.br/ofertas#nav-header"
+                if pagina == 1
+                else f"https://www.mercadolivre.com.br/ofertas?page={pagina}#nav-header"
+            )
+
+            print(f"\n🌐 [Página {pagina}] Buscando ofertas em {url_ofertas}...")
+
             try:
-                page.goto(url_ofertas, wait_until="domcontentloaded", timeout=30000)
+                page.goto(url_ofertas, wait_until="domcontentloaded", timeout=25000)
                 time.sleep(1.5)
 
                 for _ in range(3):
-                    page.mouse.wheel(0, 800)
-                    time.sleep(0.4)
+                    page.mouse.wheel(0, 1200)
+                    time.sleep(0.3)
 
                 elementos = page.query_selector_all("a[href]")
                 urls = []
@@ -340,24 +357,30 @@ def minerar_produtos(meta_qtd: int = 50, intervalo_minutos: int = 30):
                         if url_limpa not in urls:
                             urls.append(url_limpa)
 
-                print(f"📦 {len(urls)} anúncios encontrados. Verificando...")
+                print(f"📦 {len(urls)} anúncios na página. Analisando...")
 
-                for u in urls:
+                for idx, u in enumerate(urls, start=1):
                     if produtos_salvos >= meta_qtd:
                         break
 
+                    print(f"\n🔎 [{idx}/{len(urls)}] Abrindo: {u[:65]}...")
                     dados = extrair_dados_produto(page, u)
                     if dados:
-                        print(f"🎯 Vídeo e Link meli.la OK: {dados['titulo'][:35]}...")
+                        if dados["titulo"] in titulos_existentes:
+                            print("   ⏩ Pulando: produto já está no CSV.")
+                            continue
+
+                        print(f"🎬 Capturado: {dados['titulo'][:45]}...")
                         try:
                             dados["supabase_url"] = upload_supabase_stream(dados["video_url"])
-                            
+
                             horario_str = proximo_dt.strftime("%Y-%m-%d %H:%M")
                             salvar_linha_csv(dados, horario_str)
 
+                            titulos_existentes.add(dados["titulo"])
                             produtos_salvos += 1
                             proximo_dt += timedelta(minutes=intervalo_minutos)
-                            print(f"⭐ Salvos com sucesso: {produtos_salvos}/{meta_qtd}")
+                            print(f"⭐ Salvos: {produtos_salvos}/{meta_qtd}")
                         except Exception as up_err:
                             print(f"❌ Falha no Supabase: {up_err}")
 
