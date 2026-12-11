@@ -2,6 +2,7 @@ import os
 import re
 import uuid
 import time
+import shutil
 import subprocess
 import requests
 import pandas as pd
@@ -47,41 +48,68 @@ def obter_duracao_video(caminho_video: str) -> float:
 
 
 def upload_supabase_stream(video_url: str) -> str:
-    """Baixa o vídeo MP4, estende se tiver menos de 15s e envia para o bucket do Supabase."""
+    """Baixa o vídeo completo (.m3u8 ou .mp4), estende se for <15s e envia ao Supabase."""
     nome_arquivo = f"ml_{uuid.uuid4().hex[:12]}.mp4"
     caminho_bruto = f"raw_{nome_arquivo}"
     caminho_final = f"temp_{nome_arquivo}"
 
-    print(f"   📥 Baixando vídeo: {video_url[:65]}...")
-    headers = {"User-Agent": "Mozilla/5.0"}
-    res = requests.get(video_url, headers=headers, stream=True, timeout=60)
-    res.raise_for_status()
+    tem_ffmpeg = shutil.which("ffmpeg") is not None
+    if not tem_ffmpeg:
+        print("   ⚠️ AVISO: FFmpeg não encontrado no PATH! Feche e reabra o terminal/VS Code.")
 
-    with open(caminho_bruto, "wb") as f:
-        for chunk in res.iter_content(chunk_size=16384):
-            if chunk:
-                f.write(chunk)
-
-    arquivo_para_upload = caminho_bruto
-    duracao = obter_duracao_video(caminho_bruto)
-
-    if 0 < duracao < DURACAO_MINIMA_SEGUNDOS:
-        print(f"   🔄 Vídeo curto ({duracao:.1f}s). Estendendo para {DURACAO_MINIMA_SEGUNDOS}s...")
+    # 1. Download (HLS .m3u8 via FFmpeg ou MP4 direto via requests)
+    if ".m3u8" in video_url and tem_ffmpeg:
+        print(f"   📥 Baixando vídeo COMPLETO (HLS): {video_url[:65]}...")
         proc = subprocess.run(
             [
                 "ffmpeg", "-y",
-                "-stream_loop", "-1",
-                "-i", caminho_bruto,
-                "-t", str(DURACAO_MINIMA_SEGUNDOS),
+                "-headers", "User-Agent: Mozilla/5.0\r\n",
+                "-i", video_url,
                 "-c", "copy",
-                caminho_final
+                "-bsf:a", "aac_adtstoasc",
+                caminho_bruto
             ],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
+            stderr=subprocess.DEVNULL,
+            timeout=90
         )
-        if proc.returncode == 0 and os.path.exists(caminho_final) and os.path.getsize(caminho_final) > 0:
-            arquivo_para_upload = caminho_final
+        if proc.returncode != 0 or not os.path.exists(caminho_bruto):
+            raise Exception("Falha ao baixar stream .m3u8 com FFmpeg.")
+    else:
+        print(f"   📥 Baixando vídeo MP4: {video_url[:65]}...")
+        headers = {"User-Agent": "Mozilla/5.0"}
+        res = requests.get(video_url, headers=headers, stream=True, timeout=60)
+        res.raise_for_status()
+        with open(caminho_bruto, "wb") as f:
+            for chunk in res.iter_content(chunk_size=16384):
+                if chunk:
+                    f.write(chunk)
 
+    # 2. Verifica duração e faz loop se ainda for menor que 15s
+    arquivo_para_upload = caminho_bruto
+    if tem_ffmpeg:
+        duracao = obter_duracao_video(caminho_bruto)
+        print(f"   ⏱️ Duração capturada: {duracao:.1f}s")
+
+        if 0 < duracao < DURACAO_MINIMA_SEGUNDOS:
+            print(f"   🔄 Estendendo vídeo curto para {DURACAO_MINIMA_SEGUNDOS}s...")
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-stream_loop", "-1",
+                    "-i", caminho_bruto,
+                    "-t", str(DURACAO_MINIMA_SEGUNDOS),
+                    "-c:v", "libx264", "-preset", "fast",
+                    "-c:a", "aac",
+                    caminho_final
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+            if proc.returncode == 0 and os.path.exists(caminho_final) and os.path.getsize(caminho_final) > 0:
+                arquivo_para_upload = caminho_final
+
+    # 3. Upload para o Supabase
     print(f"   ☁️ Enviando ao Supabase ({nome_arquivo})...")
     with open(arquivo_para_upload, "rb") as f:
         supabase.storage.from_(SUPABASE_BUCKET).upload(
@@ -201,13 +229,18 @@ def obter_link_meli_la(page) -> str | None:
 
 
 def extrair_dados_produto(page, url_produto: str) -> dict | None:
-    """Extrai título, descrição (máx 300 chars), vídeo MP4 e link meli.la."""
+    """Extrai título, descrição (máx 300 chars), vídeo (.m3u8 ou .mp4) e link meli.la."""
     try:
         mp4_interceptados = []
+        m3u8_interceptados = []
 
         def capturar_resposta(response):
-            if ".mp4" in response.url and ("mlstatic.com" in response.url or "mercadolivre" in response.url):
-                mp4_interceptados.append(response.url)
+            url = response.url
+            if "mlstatic.com" in url or "mercadolivre" in url:
+                if ".m3u8" in url:
+                    m3u8_interceptados.append(url)
+                elif ".mp4" in url:
+                    mp4_interceptados.append(url)
 
         page.on("response", capturar_resposta)
         page.goto(url_produto, wait_until="domcontentloaded", timeout=20000)
@@ -219,16 +252,16 @@ def extrair_dados_produto(page, url_produto: str) -> dict | None:
         tem_thumb_video = page.locator(seletor_thumb_video).count() > 0
         matches_html = re.findall(r'https://[^\s"\'<>]+\.mp4[^\s"\'<>]*', conteudo)
 
-        if not tem_thumb_video and not matches_html and not mp4_interceptados:
+        if not tem_thumb_video and not matches_html and not mp4_interceptados and not m3u8_interceptados:
             page.remove_listener("response", capturar_resposta)
             print("   ⏩ Pulando: anúncio sem vídeo.")
             return None
 
-        # Se tem miniatura de vídeo, clica para carregar o stream principal
+        # Se tem miniatura de vídeo, clica para carregar o stream principal (.m3u8 / .mp4)
         if tem_thumb_video:
             try:
                 page.locator(seletor_thumb_video).first.click(timeout=2000)
-                time.sleep(1.0)
+                time.sleep(1.2)
             except Exception:
                 pass
 
@@ -240,9 +273,15 @@ def extrair_dados_produto(page, url_produto: str) -> dict | None:
             if src:
                 candidatos.append(src)
 
-        video_url = selecionar_melhor_video_url(candidatos)
+        video_url = None
+        if m3u8_interceptados and shutil.which("ffmpeg"):
+            # Pega o último .m3u8 carregado após clicar no play (geralmente o stream principal)
+            video_url = m3u8_interceptados[-1]
+        else:
+            video_url = selecionar_melhor_video_url(candidatos)
+
         if not video_url:
-            print("   ⏩ Pulando: player sem URL .mp4 direta (somente HLS/blob).")
+            print("   ⏩ Pulando: nenhum vídeo válido encontrado.")
             return None
 
         # 1. Título
