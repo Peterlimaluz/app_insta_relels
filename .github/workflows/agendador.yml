@@ -1,9 +1,7 @@
 name: Agendador de Reels Automatico
 
 on:
-  schedule:
-    - cron: '3,18,33,48 * * * *'  # Executa a cada 15 minutos em segundo plano
-  workflow_dispatch:        # Permite disparar manualmente pelo botão no GitHub
+  workflow_dispatch:        # Disparo via API (cron-job.org) ou botão manual
 
 permissions:
   contents: write           # Permissão para o bot salvar alterações no CSV
