@@ -1,5 +1,6 @@
 import os
 import sys
+import random
 import datetime
 import urllib.request
 import pandas as pd
@@ -9,159 +10,209 @@ from youtube_uploader import YouTubeShortsPublisher
 
 CSV_FILE = os.getenv("CSV_FILE_PATH", "agendamento.csv")
 BRASILIA_TZ = datetime.timezone(datetime.timedelta(hours=-3))
+MAX_POSTS_POR_EXECUCAO = 1  # Evita rajadas que acionam filtro anti-spam
+
+GANCHOS_COPY = [
+    "Olha o preço que apareceu hoje 👇",
+    "Achado real com queda de preço no Mercado Livre 🔥",
+    "Esse item entrou em oferta relâmpago agora ⚡",
+    "Se você estava esperando baixar o preço, a hora é agora 👇",
+]
+
+CTAS_INSTAGRAM = [
+    "💬 Quer o link oficial com desconto? Comente QUERO que eu envio no seu Direct!",
+    "📩 Comente LINK aqui embaixo que te mando a oferta direto na DM (ou acesse o link na Bio)!",
+    "👇 Comente EU QUERO para receber o link do Mercado Livre no seu Direct agora!",
+]
+
+
+def _limpar_campo(valor) -> str:
+    txt = str(valor).strip()
+    return "" if txt.lower() in ("nan", "none") else txt
+
+
+def montar_bloco_preco(row) -> str:
+    preco_de = _limpar_campo(row.get("preco_de", ""))
+    preco_por = _limpar_campo(row.get("preco_por", ""))
+    desconto = _limpar_campo(row.get("desconto_pct", ""))
+
+    if preco_por:
+        linha = f"🏷️ De {preco_de} por {preco_por}" if preco_de else f"💰 Por {preco_por}"
+        if desconto:
+            linha += f" ({desconto})"
+        return f"\n\n{linha}"
+    return ""
+
+
+def montar_textos(row) -> tuple[str, str, str, str]:
+    titulo = _limpar_campo(row.get("titulo", ""))
+    descricao = _limpar_campo(row.get("descricao", ""))
+    link_compra = _limpar_campo(row.get("link_compra", ""))
+
+    gancho = random.choice(GANCHOS_COPY)
+    bloco_preco = montar_bloco_preco(row)
+    hashtags = "#achadinhos #ofertas #mercadolivre #promocao #desconto"
+
+    # 1. Instagram: SEM URL na legenda (força comentário -> sobe alcance + DM clicável)
+    cta_ig = random.choice(CTAS_INSTAGRAM)
+    caption_ig = (
+        f"{gancho}\n\n"
+        f"✨ {titulo}{bloco_preco}\n\n"
+        f"{descricao[:180]}\n\n"
+        f"{cta_ig}\n\n"
+        f"⚠️ Preços e estoques mudam rápido no Mercado Livre.\n\n{hashtags}"
+    )
+
+    # 2. Facebook Reels: SEM URL na legenda + URL no 1º comentário
+    caption_fb = (
+        f"{gancho}\n\n"
+        f"✨ {titulo}{bloco_preco}\n\n"
+        f"🔗 O link oficial com desconto está no PRIMEIRO COMENTÁRIO 👇\n\n"
+        f"Salve esse vídeo para não perder! {hashtags}"
+    )
+
+    comentario_fb = ""
+    if link_compra:
+        comentario_fb = (
+            f"🛒 Link oficial no Mercado Livre: {link_compra}\n\n"
+            f"⚠️ Atenção: o preço promocional pode mudar a qualquer momento."
+        )
+
+    # 3. YouTube Shorts: CTA direcionando para a bio do canal
+    caption_yt = (
+        f"{titulo}{bloco_preco}\n\n"
+        f"{descricao[:220]}\n\n"
+        f"🔗 Ofertas atualizadas no link do perfil do canal."
+    )
+
+    return caption_ig, caption_fb, comentario_fb, caption_yt
+
 
 def run():
     ig_id = os.getenv("IG_ID")
     token = os.getenv("META_TOKEN") or os.getenv("TOKEN")
     fb_page_id = os.getenv("FB_PAGE_ID")
-    fb_page_token = os.getenv("FB_PAGE_TOKEN")  # <--- Lê o token da Página
+    fb_page_token = os.getenv("FB_PAGE_TOKEN")
     supa_url = os.getenv("SUPABASE_URL")
     supa_key = os.getenv("SUPABASE_KEY")
     supa_bucket = os.getenv("SUPABASE_BUCKET", "videos-reels")
 
-    if not ig_id:
-        print("❌ Erro: Variável de ambiente IG_ID não foi encontrada.")
-    if not token:
-        print("❌ Erro: Variável de ambiente META_TOKEN/TOKEN não foi encontrada.")
-
     if not ig_id or not token:
+        print("❌ Erro: IG_ID ou META_TOKEN não configurados.")
         sys.exit(1)
 
     if not os.path.exists(CSV_FILE):
-        print(f"⚠️ Arquivo CSV '{CSV_FILE}' não encontrado. Encerrando.")
+        print(f"⚠️ Arquivo CSV '{CSV_FILE}' não encontrado.")
         return
 
     try:
-        df = pd.read_csv(CSV_FILE, skipinitialspace=True)
+        df = pd.read_csv(CSV_FILE, skipinitialspace=True, dtype={"status": str})
     except Exception:
-        df = pd.read_csv(CSV_FILE, skipinitialspace=True, engine='python')
+        df = pd.read_csv(CSV_FILE, skipinitialspace=True, engine="python", dtype={"status": str})
 
-    if 'status' not in df.columns:
-        df['status'] = ''
+    if "status" not in df.columns:
+        df["status"] = ""
+    df["status"] = df["status"].fillna("").astype(object)
 
-    df['status'] = df['status'].astype(str).fillna('')
-
-    # Inicializa o publisher passando o token específico da Página
     publisher = MetaPublisher(
-        instagram_account_id=ig_id, 
-        access_token=token, 
+        instagram_account_id=ig_id,
+        access_token=token,
         facebook_page_id=fb_page_id,
-        facebook_page_token=fb_page_token
+        facebook_page_token=fb_page_token,
     )
-    uploader = None
-    yt_publisher = YouTubeShortsPublisher()
+    uploader = SupabaseUploader(supa_url, supa_key, bucket_name=supa_bucket) if (supa_url and supa_key) else None
 
-    if supa_url and supa_key:
-        uploader = SupabaseUploader(supa_url, supa_key, bucket_name=supa_bucket)
+    yt_publisher = None
+    try:
+        yt_publisher = YouTubeShortsPublisher()
+    except Exception as yt_init_err:
+        print(f"⚠️ YouTube desabilitado nesta execução: {yt_init_err}")
 
     agora = datetime.datetime.now(BRASILIA_TZ)
+    posts_nesta_execucao = 0
     houve_postagem = False
 
-    print(f"🔍 Verificando agendamentos em {CSV_FILE} (Horário atual do servidor: {agora.strftime('%Y-%m-%d %H:%M:%S')})...")
+    print(f"🔍 Verificando {CSV_FILE} ({agora.strftime('%Y-%m-%d %H:%M:%S')})...")
 
     for line_num, (idx, row) in enumerate(df.iterrows(), start=1):
-        status = str(row.get('status', '')).strip().upper()
-        if status in ['CONCLUIDO', 'CONCLUÍDO']:
+        if posts_nesta_execucao >= MAX_POSTS_POR_EXECUCAO:
+            print(f"🛑 Limite de {MAX_POSTS_POR_EXECUCAO} post por execução atingido.")
+            break
+
+        status = _limpar_campo(row.get("status", "")).upper()
+        if status in ["CONCLUIDO", "CONCLUÍDO"]:
             continue
 
-        agendamento_str = str(row.get('agendamento_data_hora', '')).strip()
-        try:
-            data_agendada = datetime.datetime.strptime(
-                agendamento_str, "%Y-%m-%d %H:%M"
-            ).replace(tzinfo=BRASILIA_TZ)
-        except ValueError:
+        agendamento_str = _limpar_campo(row.get("agendamento_data_hora", ""))
+        data_agendada = None
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
             try:
-                data_agendada = datetime.datetime.strptime(
-                    agendamento_str, "%Y-%m-%d %H:%M:%S"
-                ).replace(tzinfo=BRASILIA_TZ)
+                data_agendada = datetime.datetime.strptime(agendamento_str, fmt).replace(tzinfo=BRASILIA_TZ)
+                break
             except ValueError:
-                print(f"⚠️ Data inválida na linha {line_num} ('{agendamento_str}'). Ignorando.")
                 continue
 
+        if not data_agendada:
+            print(f"⚠️ Data inválida na linha {line_num} ('{agendamento_str}').")
+            continue
+
         if agora >= data_agendada:
-            video_input = str(row['video_path']).strip()
-            titulo = str(row.get('titulo', '')).strip()
-            descricao = str(row.get('descricao', '')).strip()
-            link_compra = str(row.get('link_compra', '')).strip()
+            video_input = _limpar_campo(row.get("video_path", ""))
+            titulo = _limpar_campo(row.get("titulo", ""))
+            link_compra = _limpar_campo(row.get("link_compra", ""))
+            caption_ig, caption_fb, comentario_fb, caption_yt = montar_textos(row)
 
-            # Montagem unificada da legenda para todas as redes sociais com a mensagem de urgência
-            aviso_urgencia = (
-                "⚠️ ATENÇÃO: Após clicar no link, efetue a compra antes das 24h, "
-                "pois os preços mudam repentinamente! ⏳🚨"
-            )
-            
-            bloco_link = ""
-            if link_compra:
-                bloco_link = f"\n\n🛒 Compre aqui: {link_compra}\n{aviso_urgencia}"
-
-            caption = f"{titulo}\n\n{descricao}{bloco_link}\n\n⚡ Oferta por tempo limitado! Aproveite antes que acabe o estoque."
-
-            print(f"🚀 Horário atingido para o item da linha {line_num} (Agendado: {agendamento_str}). Publicando...")
+            print(f"🚀 Publicando linha {line_num} (Agendado: {agendamento_str})...")
 
             try:
                 caminho_local_yt = None
-
-                # 1. Obter URL pública para a Meta e arquivo local para o YouTube Shorts
-                if video_input.startswith("http://") or video_input.startswith("https://"):
+                if video_input.startswith(("http://", "https://")):
                     video_url = video_input
-                    caminho_temp = f"temp_video_{idx}.mp4"
-                    print("📥 Baixando vídeo da URL para envio ao YouTube Shorts...")
-                    urllib.request.urlretrieve(video_url, caminho_temp)
-                    caminho_local_yt = caminho_temp
+                    if yt_publisher:
+                        caminho_temp = f"temp_video_{idx}.mp4"
+                        urllib.request.urlretrieve(video_url, caminho_temp)
+                        caminho_local_yt = caminho_temp
                 else:
-                    if os.path.exists(video_input):
-                        caminho_local_yt = video_input
-                        if not uploader:
-                            raise ValueError("SupabaseUploader não configurado para vídeos locais.")
-                        print(f"📤 Upload do vídeo local para o Supabase: {video_input}")
-                        video_url = uploader.upload_local_video(video_input)
-                    else:
-                        raise FileNotFoundError(f"Arquivo local '{video_input}' não encontrado no servidor.")
+                    if not os.path.exists(video_input) or not uploader:
+                        raise FileNotFoundError(f"Vídeo local inválido ou Supabase não configurado: {video_input}")
+                    caminho_local_yt = video_input
+                    video_url = uploader.upload_local_video(video_input)
 
-                # Diagnóstico de tokens da Meta
-                print(f"📡 Postando no Instagram (ID: {ig_id})...")
-                if fb_page_token:
-                    print(f"📡 Postando no Facebook Page com token dedicado (Prefixo: {fb_page_token[:15]}...)")
-                else:
-                    print("⚠️ Alerta: FB_PAGE_TOKEN está vazio ou não foi lido do ambiente!")
+                res = publisher.publicar_reels(
+                    video_url=video_url,
+                    caption_ig=caption_ig,
+                    caption_fb=caption_fb,
+                    comentario_fb=comentario_fb,
+                )
+                print(f"✅ Meta OK! IG: {res.get('instagram')} | FB: {res.get('facebook')}")
 
-                # 2. Publicação na Meta (Instagram Reels e Página do Facebook)
-                res = publisher.publicar_reels(video_url, caption)
-                print(f"✅ Sucesso na Meta! Post ID: {res.get('id')}")
-
-                # 3. Publicação no YouTube Shorts (vídeo + comentário com link e aviso)
-                if caminho_local_yt and os.path.exists(caminho_local_yt):
-                    print(f"🎬 Enviando para o YouTube Shorts: {caminho_local_yt}")
-                    sucesso_yt = yt_publisher.postar_shorts(
+                if yt_publisher and caminho_local_yt and os.path.exists(caminho_local_yt):
+                    yt_publisher.postar_shorts(
                         caminho_video_local=caminho_local_yt,
-                        titulo=titulo if titulo else "Oferta Imperdível",
-                        descricao=caption,
+                        titulo=titulo or "Achado do Dia",
+                        descricao=caption_yt,
                         link_compra=link_compra,
-                        logger=print
+                        logger=print,
                     )
-                    if sucesso_yt:
-                        print("✅ Sucesso no YouTube Shorts!")
-                    else:
-                        print("⚠️ Falha ao publicar no YouTube Shorts.")
-
                     if caminho_local_yt.startswith("temp_video_") and os.path.exists(caminho_local_yt):
                         os.remove(caminho_local_yt)
-                else:
-                    print("⚠️ Vídeo local não encontrado para envio direto ao YouTube Shorts.")
 
-                df.at[idx, 'status'] = 'CONCLUIDO'
+                df.at[idx, "status"] = "CONCLUIDO"
                 houve_postagem = True
+                posts_nesta_execucao += 1
+
             except Exception as e:
-                print(f"❌ Erro ao publicar item {line_num}: {e}")
+                print(f"❌ Erro ao publicar linha {line_num}: {e}")
         else:
             diferenca_min = int((data_agendada - agora).total_seconds() / 60)
-            print(f"⏳ Item {line_num} agendado para {agendamento_str} (faltam {diferenca_min} min). Pulando.")
+            print(f"⏳ Linha {line_num}: faltam {diferenca_min} min.")
 
     if houve_postagem:
         df.to_csv(CSV_FILE, index=False)
-        print(f"💾 {CSV_FILE} atualizado com os novos status no repositório.")
+        print(f"💾 {CSV_FILE} salvo com sucesso.")
     else:
-        print("ℹ️ Nenhuma postagem pendente para o horário atual.")
+        print("ℹ️ Nenhuma postagem pendente agora.")
+
 
 if __name__ == "__main__":
     run()

@@ -47,4 +47,4 @@ jobs:
           git config --global user.name 'github-actions[bot]'
           git config --global user.email 'github-actions[bot]@users.noreply.github.com'
           git add agendamento.csv || true
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto: Atualiza status de postagem no agendamento.csv" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto: Atualiza status de postagem no agendamento.csv" && git pull --rebase && git push)
